@@ -1,0 +1,11 @@
+[project]
+name = "gestiova"
+version = "1.0.0"
+description = "Gestiova - Control de inventario y cierres"
+requires-python = ">=3.9"
+dependencies = [
+    "flet",
+]
+
+[tool.flet.app]
+path = "src"
