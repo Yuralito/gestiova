@@ -280,6 +280,52 @@ def obtener_codigo_dispositivo() -> str:
     return nuevo
 
 
+def _clave_hmac_fecha() -> bytes:
+    # Clave derivada del código de dispositivo. Si alguien edita la fecha
+    # en la BD sin conocer el device_id, el HMAC no coincide.
+    return hashlib.sha256(("GESTIOVA_FECHA|" + obtener_codigo_dispositivo()).encode()).digest()
+
+
+def firmar_fecha(fecha_iso: str) -> str:
+    firma = hmac.new(_clave_hmac_fecha(), fecha_iso.encode(), hashlib.sha256).hexdigest()[:32]
+    return f"{fecha_iso}|{firma}"
+
+
+def verificar_fecha_firmada(valor: str):
+    try:
+        partes = valor.split("|")
+        if len(partes) != 2:
+            return None
+        fecha_iso, firma = partes
+        esperada = hmac.new(_clave_hmac_fecha(), fecha_iso.encode(), hashlib.sha256).hexdigest()[:32]
+        if not hmac.compare_digest(firma, esperada):
+            return None
+        return date.fromisoformat(fecha_iso)
+    except Exception:
+        return None
+
+
+def obtener_fecha_maxima_vista():
+    guardado = obtener_configuracion("fecha_maxima_vista")
+    if not guardado:
+        return None
+    return verificar_fecha_firmada(guardado)
+
+
+def actualizar_fecha_maxima_vista():
+    hoy = date.today()
+    anterior = obtener_fecha_maxima_vista()
+    if anterior is None or hoy > anterior:
+        guardar_configuracion("fecha_maxima_vista", firmar_fecha(hoy.isoformat()))
+
+
+def reloj_atrasado() -> bool:
+    maxima = obtener_fecha_maxima_vista()
+    if maxima is None:
+        return False
+    return date.today() < maxima
+
+
 def verificar_codigo_activacion(codigo: str, codigo_dispositivo: str):
     try:
         partes = codigo.strip().split("|")
@@ -307,13 +353,13 @@ def verificar_codigo_activacion(codigo: str, codigo_dispositivo: str):
 def licencia_activa():
     codigo = obtener_configuracion("licencia_codigo")
     if not codigo:
-        return False, "Sin licencia activa.", 0
+        return False, "Sin licencia activa.", 0, None
     codigo_dispositivo = obtener_codigo_dispositivo()
     valido, mensaje, expira = verificar_codigo_activacion(codigo, codigo_dispositivo)
     if not valido:
-        return False, mensaje, 0
+        return False, mensaje, 0, None
     dias = (expira - date.today()).days
-    return True, f"Licencia activa hasta {expira.isoformat()}.", dias
+    return True, f"Licencia activa hasta {expira.isoformat()}.", dias, expira
 
 
 def prueba_activa():
@@ -334,7 +380,9 @@ def prueba_activa():
 
 
 def acceso_permitido():
-    activa, msg_lic, dias = licencia_activa()
+    if reloj_atrasado():
+        return False, "Se detectó un cambio en la fecha del dispositivo. Corrige la fecha para continuar.", "reloj", 0
+    activa, msg_lic, dias, expira = licencia_activa()
     if activa:
         return True, msg_lic, "licencia", dias
     prueba, msg_prueba, horas = prueba_activa()
@@ -545,25 +593,26 @@ def limpiar_intentos_pin(rol):
 def main(page: ft.Page):
     page.title = "Gestiova"
     page.theme_mode = ft.ThemeMode.LIGHT
-    page.bgcolor = "#E2E6EC"
+    page.bgcolor = "#EDEFF3"
     page.padding = 0
 
     page.theme = ft.Theme(
         color_scheme=ft.ColorScheme(
-            primary="#172C45",
-            secondary="#D5AD63",
-            surface="#EEF1F5",
-            on_surface="#172C45",
+            primary="#1F3A5F",
+            secondary="#B8935A",
+            surface="#F7F8FA",
+            on_surface="#1F3A5F",
         ),
         visual_density=ft.VisualDensity.COMFORTABLE,
     )
 
-    AZUL = "#172C45"
-    DORADO = "#D5AD63"
-    GRIS = "#5A6678"
-    ROJO = "#C45B5B"
-    VERDE = "#27845B"
-    FONDO_TARJETA = "#F4F6F9"
+    AZUL = "#1F3A5F"
+    DORADO = "#B8935A"
+    GRIS = "#6B7787"
+    ROJO = "#B85C5C"
+    VERDE = "#2E7D5B"
+    FONDO_TARJETA = "#F7F8FA"
+    BORDE = "#DDE2E9"
 
     contenido = ft.Container(expand=True)
 
@@ -592,6 +641,7 @@ def main(page: ft.Page):
         guardar_configuracion("prueba_inicio", datetime.now().isoformat())
 
     codigo_dispositivo = obtener_codigo_dispositivo()
+    actualizar_fecha_maxima_vista()
 
     # ======================================
     # CONTROL DE ACCESO
@@ -604,9 +654,13 @@ def main(page: ft.Page):
 
     def mostrar_acceso():
         page.navigation_bar = None
+        actualizar_fecha_maxima_vista()
         permitido, motivo, tipo, info = acceso_permitido()
         if not permitido:
-            mostrar_pantalla_bloqueo()
+            if tipo == "reloj":
+                mostrar_pantalla_reloj()
+            else:
+                mostrar_pantalla_bloqueo()
             return
         if not pines_configurados():
             mostrar_configuracion_inicial()
@@ -617,9 +671,9 @@ def main(page: ft.Page):
     def activar_licencia(codigo):
         valido, mensaje, expira = verificar_codigo_activacion(codigo, codigo_dispositivo)
         if not valido:
-            return False, mensaje
+            return False, mensaje, None
         guardar_configuracion("licencia_codigo", codigo.strip())
-        return True, f"Licencia activada hasta {expira.isoformat()}."
+        return True, f"Licencia activada hasta {expira.isoformat()}.", expira
 
     async def abrir_whatsapp():
         url = construir_url_whatsapp(codigo_dispositivo)
@@ -630,6 +684,38 @@ def main(page: ft.Page):
                 await page.launch_url(url)
             except Exception:
                 pass
+
+    def mostrar_pantalla_reloj():
+        titulo = ft.Text("Fecha del dispositivo incorrecta", size=28, weight=ft.FontWeight.BOLD, color=AZUL, text_align=ft.TextAlign.CENTER)
+        mensaje = ft.Text(
+            "Gestiova detectó que la fecha del dispositivo fue atrasada. "
+            "Corrige la fecha y la hora en los ajustes del sistema y vuelve a abrir la aplicación.",
+            size=15, color=GRIS, text_align=ft.TextAlign.CENTER,
+        )
+        boton = ft.Button(content="Volver a comprobar", icon=ft.Icons.REFRESH, on_click=lambda e: mostrar_acceso())
+        contenido.content = ft.Column(
+            controls=[
+                ft.Container(
+                    content=ft.Column(
+                        controls=[
+                            ft.Icon(ft.Icons.WARNING_AMBER_ROUNDED, size=55, color=DORADO),
+                            titulo,
+                            mensaje,
+                            boton,
+                        ],
+                        spacing=15,
+                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    padding=30,
+                    bgcolor=FONDO_TARJETA,
+                    border_radius=22,
+                    margin=20,
+                )
+            ],
+            alignment=ft.MainAxisAlignment.CENTER,
+            expand=True,
+        )
+        page.update()
 
     def mostrar_pantalla_bloqueo():
         titulo = ft.Text("Gestiova", size=34, weight=ft.FontWeight.BOLD, color=AZUL)
@@ -678,6 +764,7 @@ def main(page: ft.Page):
             multiline=False,
             text_size=15,
             bgcolor="#FFFFFF",
+            border_radius=14,
         )
         error_activacion = ft.Text("", size=13, color=ROJO, text_align=ft.TextAlign.CENTER)
 
@@ -687,13 +774,13 @@ def main(page: ft.Page):
                 error_activacion.value = "Introduce el código de activación."
                 page.update()
                 return
-            ok, mensaje = activar_licencia(codigo)
+            ok, mensaje, expira = activar_licencia(codigo)
             if not ok:
                 error_activacion.value = mensaje
                 page.update()
                 return
             error_activacion.value = ""
-            mostrar_acceso()
+            mostrar_dialogo_activacion(expira)
 
         boton_activar = ft.Button(
             content="Activar licencia",
@@ -719,9 +806,9 @@ def main(page: ft.Page):
                             ft.Text("Tu código de dispositivo:", size=13, color=GRIS),
                             ft.Container(
                                 content=codigo_texto,
-                                bgcolor="#FFF8E7",
+                                bgcolor="#FBF4E6",
                                 padding=15,
-                                border_radius=12,
+                                border_radius=16,
                             ),
                             boton_copiar,
                             aviso_copiado,
@@ -737,7 +824,7 @@ def main(page: ft.Page):
                     ),
                     padding=30,
                     bgcolor=FONDO_TARJETA,
-                    border_radius=18,
+                    border_radius=22,
                     margin=20,
                 )
             ],
@@ -747,6 +834,41 @@ def main(page: ft.Page):
         )
         page.update()
 
+    def mostrar_dialogo_activacion(expira):
+        def cerrar(ev):
+            page.pop_dialog()
+            mostrar_acceso()
+
+        dialogo = ft.AlertDialog(
+            modal=True,
+            title=ft.Row(
+                controls=[
+                    ft.Icon(ft.Icons.VERIFIED, color=VERDE, size=28),
+                    ft.Text("Licencia activada", size=20, weight=ft.FontWeight.BOLD, color=AZUL),
+                ],
+                spacing=10,
+            ),
+            content=ft.Column(
+                controls=[
+                    ft.Text(
+                        f"Tu licencia está activa hasta el {expira.isoformat()}.",
+                        size=15, color=AZUL,
+                    ),
+                    ft.Text(
+                        "Ya puedes usar Gestiova sin restricciones.",
+                        size=13, color=GRIS,
+                    ),
+                ],
+                tight=True,
+                spacing=8,
+            ),
+            actions=[
+                ft.Button(content="Continuar", on_click=cerrar),
+            ],
+            actions_alignment=ft.MainAxisAlignment.CENTER,
+        )
+        page.show_dialog(dialogo)
+
     def mostrar_configuracion_inicial():
         titulo = ft.Text("Configurar seguridad", size=25, weight=ft.FontWeight.BOLD, color=AZUL)
         explicacion = ft.Text(
@@ -755,10 +877,10 @@ def main(page: ft.Page):
             "podrá gestionar el negocio sin acceder a los costos.",
             size=14, color=GRIS,
         )
-        pin_propietario = ft.TextField(label="PIN del propietario", password=True, keyboard_type=ft.KeyboardType.NUMBER, max_length=6, text_size=15)
-        confirmar_propietario = ft.TextField(label="Confirmar PIN del propietario", password=True, keyboard_type=ft.KeyboardType.NUMBER, max_length=6, text_size=15)
-        pin_administrador = ft.TextField(label="PIN del administrador", password=True, keyboard_type=ft.KeyboardType.NUMBER, max_length=6, text_size=15)
-        confirmar_administrador = ft.TextField(label="Confirmar PIN del administrador", password=True, keyboard_type=ft.KeyboardType.NUMBER, max_length=6, text_size=15)
+        pin_propietario = ft.TextField(label="PIN del propietario", password=True, keyboard_type=ft.KeyboardType.NUMBER, max_length=6, text_size=15, border_radius=14)
+        confirmar_propietario = ft.TextField(label="Confirmar PIN del propietario", password=True, keyboard_type=ft.KeyboardType.NUMBER, max_length=6, text_size=15, border_radius=14)
+        pin_administrador = ft.TextField(label="PIN del administrador", password=True, keyboard_type=ft.KeyboardType.NUMBER, max_length=6, text_size=15, border_radius=14)
+        confirmar_administrador = ft.TextField(label="Confirmar PIN del administrador", password=True, keyboard_type=ft.KeyboardType.NUMBER, max_length=6, text_size=15, border_radius=14)
         error = ft.Text("", color=ROJO, size=13)
 
         def crear_pines(e):
@@ -817,7 +939,7 @@ def main(page: ft.Page):
                     ),
                     padding=25,
                     bgcolor=FONDO_TARJETA,
-                    border_radius=18,
+                    border_radius=22,
                     margin=20,
                 )
             ],
@@ -838,7 +960,7 @@ def main(page: ft.Page):
                 ft.dropdown.Option(key="administrador", text="Administrador"),
             ],
         )
-        campo_pin = ft.TextField(label="PIN de acceso", password=True, keyboard_type=ft.KeyboardType.NUMBER, max_length=6, autofocus=True, text_size=15)
+        campo_pin = ft.TextField(label="PIN de acceso", password=True, keyboard_type=ft.KeyboardType.NUMBER, max_length=6, autofocus=True, text_size=15, border_radius=14)
         error = ft.Text("", color=ROJO, size=13)
 
         def entrar(e):
@@ -886,7 +1008,7 @@ def main(page: ft.Page):
                     ),
                     padding=25,
                     bgcolor=FONDO_TARJETA,
-                    border_radius=18,
+                    border_radius=22,
                     margin=20,
                 )
             ],
@@ -924,8 +1046,9 @@ def main(page: ft.Page):
             content=ft.Column(controls=controles, spacing=3),
             bgcolor=FONDO_TARJETA,
             padding=14,
-            border_radius=14,
+            border_radius=18,
             expand=True,
+            border=ft.Border.all(1, BORDE),
         )
 
     def pantalla_inicio():
@@ -999,9 +1122,9 @@ def main(page: ft.Page):
                         ],
                         spacing=8,
                     ),
-                    bgcolor="#FFF8E7",
+                    bgcolor="#FBF4E6",
                     padding=10,
-                    border_radius=10,
+                    border_radius=14,
                 )
             )
 
@@ -1047,7 +1170,7 @@ def main(page: ft.Page):
                     ],
                     spacing=8,
                 ),
-                bgcolor="#FFF8E7", padding=10, border_radius=10,
+                bgcolor="#FBF4E6", padding=10, border_radius=14,
                 margin=ft.Margin(left=20, right=20, top=5, bottom=5),
             )
 
@@ -1058,7 +1181,7 @@ def main(page: ft.Page):
                         controls=[
                             ft.Container(
                                 content=ft.Text("G", size=38, weight=ft.FontWeight.BOLD, color=DORADO),
-                                width=65, height=65, bgcolor=AZUL, border_radius=15,
+                                width=65, height=65, bgcolor=AZUL, border_radius=20,
                                 alignment=ft.Alignment.CENTER,
                             ),
                             ft.Column(
@@ -1111,8 +1234,9 @@ def main(page: ft.Page):
                         ],
                         spacing=6,
                     ),
-                    bgcolor=FONDO_TARJETA, padding=18, border_radius=16,
+                    bgcolor=FONDO_TARJETA, padding=18, border_radius=20,
                     margin=ft.Margin(left=20, right=20, top=5, bottom=5),
+                    border=ft.Border.all(1, BORDE),
                 ),
                 ft.Container(
                     content=ft.Column(
@@ -1127,7 +1251,7 @@ def main(page: ft.Page):
             ]
             + ([ft.Container(
                 content=ft.Column(controls=controles_agotados, spacing=5),
-                bgcolor="#FFF5F5", padding=14, border_radius=14,
+                bgcolor="#FDF3F3", padding=14, border_radius=18,
                 margin=ft.Margin(left=20, right=20, top=5, bottom=5),
             )] if controles_agotados else [])
             + ([ft.Container(
@@ -1148,7 +1272,7 @@ def main(page: ft.Page):
 
     def pantalla_inventario():
         mostrar_desactivados = False
-        busqueda = ft.TextField(hint_text="Buscar producto...", prefix_icon=ft.Icons.SEARCH, border_radius=12, bgcolor=FONDO_TARJETA, expand=True, text_size=15)
+        busqueda = ft.TextField(hint_text="Buscar producto...", prefix_icon=ft.Icons.SEARCH, border_radius=16, bgcolor=FONDO_TARJETA, expand=True, text_size=15)
         lista_productos = ft.Column(spacing=12)
         contador = ft.Text(color=GRIS, size=13)
         titulo_inventario = ft.Text("Inventario", size=25, weight=ft.FontWeight.BOLD, color=AZUL)
@@ -1164,9 +1288,9 @@ def main(page: ft.Page):
                 datos_economicos.append(ft.Text("Costo: " + formato_numero(costo), size=13, color=GRIS))
             etiquetas = []
             if agotado:
-                etiquetas.append(ft.Container(content=ft.Text("AGOTADO", size=10, weight=ft.FontWeight.BOLD, color="white"), bgcolor=ROJO, padding=ft.Padding(left=6, right=6, top=2, bottom=2), border_radius=6))
+                etiquetas.append(ft.Container(content=ft.Text("AGOTADO", size=10, weight=ft.FontWeight.BOLD, color="white"), bgcolor=ROJO, padding=ft.Padding(left=6, right=6, top=2, bottom=2), border_radius=8))
             elif pocas:
-                etiquetas.append(ft.Container(content=ft.Text("POCAS UNIDADES", size=10, weight=ft.FontWeight.BOLD, color="white"), bgcolor=DORADO, padding=ft.Padding(left=6, right=6, top=2, bottom=2), border_radius=6))
+                etiquetas.append(ft.Container(content=ft.Text("POCAS UNIDADES", size=10, weight=ft.FontWeight.BOLD, color="white"), bgcolor=DORADO, padding=ft.Padding(left=6, right=6, top=2, bottom=2), border_radius=8))
             return ft.Container(
                 content=ft.Column(
                     controls=[
@@ -1184,13 +1308,13 @@ def main(page: ft.Page):
                                 ft.IconButton(icon=ft.Icons.BLOCK, icon_color=ROJO, tooltip="Desactivar producto", on_click=lambda e, p=producto: confirmar_desactivar(p)),
                             ],
                         ),
-                        ft.Divider(height=1, color="#D8DEE6"),
+                        ft.Divider(height=1, color=BORDE),
                         ft.Row(controls=datos_economicos, alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                     ],
                     spacing=8,
                 ),
-                bgcolor=FONDO_TARJETA, padding=15, border_radius=15,
-                border=ft.Border.all(1, ROJO if agotado else ("#F0D9A8" if pocas else "#D8DEE6")),
+                bgcolor=FONDO_TARJETA, padding=15, border_radius=20,
+                border=ft.Border.all(1, ROJO if agotado else ("#F0D9A8" if pocas else BORDE)),
             )
 
         def crear_tarjeta_desactivado(producto):
@@ -1214,14 +1338,14 @@ def main(page: ft.Page):
                                 ft.IconButton(icon=ft.Icons.RESTORE, icon_color=VERDE, tooltip="Reactivar producto", on_click=lambda e, p=producto: confirmar_reactivar(p)),
                             ],
                         ),
-                        ft.Divider(height=1, color="#D8DEE6"),
+                        ft.Divider(height=1, color=BORDE),
                         ft.Row(controls=datos_economicos, alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                         ft.Text("Existencias: " + formato_numero(existencias), size=13, color=GRIS),
                     ],
                     spacing=8,
                 ),
-                bgcolor="#E9ECF1", padding=15, border_radius=15,
-                border=ft.Border.all(1, "#D8DEE6"),
+                bgcolor="#ECEFF3", padding=15, border_radius=20,
+                border=ft.Border.all(1, BORDE),
             )
 
         def actualizar_lista(filtro=""):
@@ -1306,13 +1430,13 @@ def main(page: ft.Page):
 
         def abrir_editor(producto=None):
             editando = producto is not None
-            nombre = ft.TextField(label="Nombre del producto", value=producto[1] if editando else "", autofocus=True, text_size=15)
-            precio = ft.TextField(label="Precio de venta", value=str(producto[2]) if editando else "", keyboard_type=ft.KeyboardType.NUMBER, text_size=15)
+            nombre = ft.TextField(label="Nombre del producto", value=producto[1] if editando else "", autofocus=True, text_size=15, border_radius=14)
+            precio = ft.TextField(label="Precio de venta", value=str(producto[2]) if editando else "", keyboard_type=ft.KeyboardType.NUMBER, text_size=15, border_radius=14)
             costo = None
             if es_propietario():
-                costo = ft.TextField(label="Costo del producto", value=str(producto[3]) if editando else "", keyboard_type=ft.KeyboardType.NUMBER, text_size=15)
-            existencias = ft.TextField(label="Existencias iniciales", value=str(producto[4]) if editando else "0", keyboard_type=ft.KeyboardType.NUMBER, text_size=15)
-            umbral = ft.TextField(label="Pocas unidades (umbral)", value=str(producto[5]) if editando else "5", keyboard_type=ft.KeyboardType.NUMBER, text_size=15)
+                costo = ft.TextField(label="Costo del producto", value=str(producto[3]) if editando else "", keyboard_type=ft.KeyboardType.NUMBER, text_size=15, border_radius=14)
+            existencias = ft.TextField(label="Existencias iniciales", value=str(producto[4]) if editando else "0", keyboard_type=ft.KeyboardType.NUMBER, text_size=15, border_radius=14)
+            umbral = ft.TextField(label="Pocas unidades (umbral)", value=str(producto[5]) if editando else "5", keyboard_type=ft.KeyboardType.NUMBER, text_size=15, border_radius=14)
             error = ft.Text("", color=ROJO, size=13)
 
             def guardar(e):
@@ -1477,7 +1601,7 @@ def main(page: ft.Page):
     # ======================================
 
     def pantalla_cierres():
-        fecha_cierre = ft.TextField(label="Fecha del cierre (AAAA-MM-DD)", value=date.today().isoformat(), width=210, text_size=15)
+        fecha_cierre = ft.TextField(label="Fecha del cierre (AAAA-MM-DD)", value=date.today().isoformat(), width=210, text_size=15, border_radius=14)
         turno = {"valor": "mañana"}
         boton_manana = ft.TextButton("Mañana", on_click=lambda e: seleccionar_turno("mañana"))
         boton_tarde = ft.TextButton("Tarde", on_click=lambda e: seleccionar_turno("tarde"))
@@ -1506,7 +1630,7 @@ def main(page: ft.Page):
                     ),
                     ft.Container(
                         content=ft.Row(controls=[ft.Text("Efectivo esperado en caja", size=13, color=GRIS), ft.Container(expand=True), resumen_previo_efectivo]),
-                        bgcolor="#E3F1E8", padding=10, border_radius=10,
+                        bgcolor="#E7F0EA", padding=10, border_radius=14,
                     ),
                 ]
                 + (
@@ -1524,8 +1648,8 @@ def main(page: ft.Page):
                 ),
                 spacing=8,
             ),
-            bgcolor=FONDO_TARJETA, padding=15, border_radius=15,
-            border=ft.Border.all(1, "#D8DEE6"),
+            bgcolor=FONDO_TARJETA, padding=15, border_radius=20,
+            border=ft.Border.all(1, BORDE),
             visible=False,
         )
 
@@ -1550,8 +1674,8 @@ def main(page: ft.Page):
             panel_resumen_previo.visible = True
 
         def actualizar_selector_turno():
-            boton_manana.style = ft.ButtonStyle(color=AZUL if turno["valor"] == "mañana" else GRIS, bgcolor="#E3D7BE" if turno["valor"] == "mañana" else FONDO_TARJETA)
-            boton_tarde.style = ft.ButtonStyle(color=AZUL if turno["valor"] == "tarde" else GRIS, bgcolor="#E3D7BE" if turno["valor"] == "tarde" else FONDO_TARJETA)
+            boton_manana.style = ft.ButtonStyle(color=AZUL if turno["valor"] == "mañana" else GRIS, bgcolor="#E6DCC8" if turno["valor"] == "mañana" else FONDO_TARJETA)
+            boton_tarde.style = ft.ButtonStyle(color=AZUL if turno["valor"] == "tarde" else GRIS, bgcolor="#E6DCC8" if turno["valor"] == "tarde" else FONDO_TARJETA)
 
         def seleccionar_turno(nuevo_turno):
             turno["valor"] = nuevo_turno
@@ -1638,12 +1762,12 @@ def main(page: ft.Page):
             ]
 
             if abierta:
-                entrada_campo = ft.TextField(label="Entrada", value=formato_numero(entrada), keyboard_type=ft.KeyboardType.NUMBER, expand=True, disabled=cierre["finalizado"], text_size=14)
-                baja_campo = ft.TextField(label="Baja", value=formato_numero(baja), keyboard_type=ft.KeyboardType.NUMBER, expand=True, disabled=cierre["finalizado"], text_size=14)
-                final_campo = ft.TextField(label="Existencias finales", value=formato_numero(existencias), keyboard_type=ft.KeyboardType.NUMBER, expand=True, disabled=cierre["finalizado"], text_size=14)
-                vencido_campo = ft.TextField(label="Vencidos", value=formato_numero(baja_vencido), keyboard_type=ft.KeyboardType.NUMBER, expand=True, disabled=cierre["finalizado"], text_size=14)
-                danado_campo = ft.TextField(label="Dañados", value=formato_numero(baja_danado), keyboard_type=ft.KeyboardType.NUMBER, expand=True, disabled=cierre["finalizado"], text_size=14)
-                perdido_campo = ft.TextField(label="Perdidos", value=formato_numero(baja_perdido), keyboard_type=ft.KeyboardType.NUMBER, expand=True, disabled=cierre["finalizado"], text_size=14)
+                entrada_campo = ft.TextField(label="Entrada", value=formato_numero(entrada), keyboard_type=ft.KeyboardType.NUMBER, expand=True, disabled=cierre["finalizado"], text_size=14, border_radius=12)
+                baja_campo = ft.TextField(label="Baja", value=formato_numero(baja), keyboard_type=ft.KeyboardType.NUMBER, expand=True, disabled=cierre["finalizado"], text_size=14, border_radius=12)
+                final_campo = ft.TextField(label="Existencias finales", value=formato_numero(existencias), keyboard_type=ft.KeyboardType.NUMBER, expand=True, disabled=cierre["finalizado"], text_size=14, border_radius=12)
+                vencido_campo = ft.TextField(label="Vencidos", value=formato_numero(baja_vencido), keyboard_type=ft.KeyboardType.NUMBER, expand=True, disabled=cierre["finalizado"], text_size=14, border_radius=12)
+                danado_campo = ft.TextField(label="Dañados", value=formato_numero(baja_danado), keyboard_type=ft.KeyboardType.NUMBER, expand=True, disabled=cierre["finalizado"], text_size=14, border_radius=12)
+                perdido_campo = ft.TextField(label="Perdidos", value=formato_numero(baja_perdido), keyboard_type=ft.KeyboardType.NUMBER, expand=True, disabled=cierre["finalizado"], text_size=14, border_radius=12)
                 motivos = ft.Column(
                     controls=[
                         ft.Text("Motivo de la baja", size=13, weight=ft.FontWeight.BOLD, color=GRIS),
@@ -1705,7 +1829,7 @@ def main(page: ft.Page):
                 perdido_campo.on_change = guardar_borrador
 
                 controles.extend([
-                    ft.Divider(height=1, color="#D8DEE6"),
+                    ft.Divider(height=1, color=BORDE),
                     ft.Text("Inicio: " + formato_numero(inicio), size=13, color=GRIS),
                     ft.Row(controls=[entrada_campo, baja_campo, final_campo], spacing=7),
                     motivos,
@@ -1716,8 +1840,8 @@ def main(page: ft.Page):
 
             return ft.Container(
                 content=ft.Column(controls=controles, spacing=10),
-                bgcolor=FONDO_TARJETA, padding=15, border_radius=15,
-                border=ft.Border.all(1, "#D8DEE6"),
+                bgcolor=FONDO_TARJETA, padding=15, border_radius=20,
+                border=ft.Border.all(1, BORDE),
             )
 
         def actualizar_tarjetas():
@@ -1750,25 +1874,7 @@ def main(page: ft.Page):
                 page.update()
                 return
 
-            if turno_seleccionado == "tarde":
-                cierre_manana = db.execute("""
-                    SELECT estado FROM cierres
-                    WHERE tienda_id = ? AND fecha = ? AND turno = 'mañana'
-                """, (tienda_principal, fecha_texto)).fetchone()
-                if cierre_manana is None or cierre_manana[0] != "finalizado":
-                    cierre["id"] = None
-                    cierre["finalizado"] = False
-                    lista_cierres.controls.clear()
-                    panel_resumen_previo.visible = False
-                    boton_finalizar.visible = False
-                    estado_texto.value = (
-                        "Primero debes finalizar el cierre de la mañana de esta fecha "
-                        "para poder abrir el de la tarde."
-                    )
-                    estado_texto.color = ROJO
-                    page.update()
-                    return
-
+            # Ya no se exige finalizar la mañana para abrir la tarde.
             registro = db.execute("""
                 SELECT id, estado FROM cierres
                 WHERE tienda_id = ? AND fecha = ? AND turno = ?
@@ -1850,7 +1956,7 @@ def main(page: ft.Page):
                             ],
                             spacing=3,
                         ),
-                        bgcolor="#E5E9EF", padding=14, border_radius=12,
+                        bgcolor="#E8ECF1", padding=14, border_radius=16,
                     ),
                     ft.Container(
                         content=ft.Column(
@@ -1861,7 +1967,7 @@ def main(page: ft.Page):
                             ],
                             spacing=3,
                         ),
-                        bgcolor="#E5E9EF", padding=14, border_radius=12,
+                        bgcolor="#E8ECF1", padding=14, border_radius=16,
                     ),
                     ft.Container(
                         content=ft.Column(
@@ -1872,7 +1978,7 @@ def main(page: ft.Page):
                             ],
                             spacing=3,
                         ),
-                        bgcolor="#E5E9EF", padding=14, border_radius=12,
+                        bgcolor="#E8ECF1", padding=14, border_radius=16,
                     ),
                 ]
 
@@ -1887,7 +1993,7 @@ def main(page: ft.Page):
                         ],
                         spacing=3,
                     ),
-                    bgcolor="#E5E9EF", padding=14, border_radius=12,
+                    bgcolor="#E8ECF1", padding=14, border_radius=16,
                 ),
                 ft.Container(
                     content=ft.Column(
@@ -1898,7 +2004,7 @@ def main(page: ft.Page):
                         ],
                         spacing=3,
                     ),
-                    bgcolor="#E5E9EF", padding=14, border_radius=12,
+                    bgcolor="#E8ECF1", padding=14, border_radius=16,
                 ),
                 *controles_economicos,
                 ft.Text("Productos dados de baja", size=15, weight=ft.FontWeight.BOLD, color=AZUL),
@@ -2005,9 +2111,6 @@ def main(page: ft.Page):
 
             page.run_task(hacer_share)
 
-        # ==================================
-        # EXPORTAR IPV (Excel .xlsx)
-        # ==================================
         async def exportar_ipv_excel(e=None):
             try:
                 registros = db.execute("""
@@ -2440,8 +2543,8 @@ def main(page: ft.Page):
                             ),
                             bgcolor=FONDO_TARJETA,
                             padding=12,
-                            border_radius=12,
-                            border=ft.Border.all(1, "#D8DEE6"),
+                            border_radius=16,
+                            border=ft.Border.all(1, BORDE),
                         )
                     )
 
@@ -2761,7 +2864,7 @@ def main(page: ft.Page):
             moneda = moneda_actual["valor"]
             for den in DENOMINACIONES[moneda]:
                 valor_guardado = contador_datos[moneda].get(str(den), 0)
-                campo = ft.TextField(value=formato_numero(valor_guardado), keyboard_type=ft.KeyboardType.NUMBER, width=90, text_size=14)
+                campo = ft.TextField(value=formato_numero(valor_guardado), keyboard_type=ft.KeyboardType.NUMBER, width=90, text_size=14, border_radius=12)
                 campo_cantidades[den] = campo
                 campo.on_change = lambda e, d=den, c=campo: actualizar_campo(d, c)
                 lista_denominaciones.controls.append(
@@ -2813,7 +2916,7 @@ def main(page: ft.Page):
                 ft.Text("Introduce la cantidad de billetes o monedas por denominación. El total se calcula automáticamente y se guarda.", size=13, color=GRIS),
                 ft.Row(controls=[selector_moneda, ft.TextButton("Limpiar moneda", on_click=limpiar_contador)], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
                 lista_denominaciones,
-                ft.Divider(height=1, color="#D8DEE6"),
+                ft.Divider(height=1, color=BORDE),
                 ft.Row(controls=[ft.Text("Total contado", size=14, color=GRIS), ft.Container(expand=True), total_moneda_texto]),
                 estado_contador,
             ],
@@ -2821,8 +2924,8 @@ def main(page: ft.Page):
         )
 
         # CAMBIO
-        entrada_precio = ft.TextField(label="Precio a pagar", keyboard_type=ft.KeyboardType.NUMBER, width=150, text_size=15)
-        entrada_pagado = ft.TextField(label="Importe pagado", keyboard_type=ft.KeyboardType.NUMBER, width=150, text_size=15)
+        entrada_precio = ft.TextField(label="Precio a pagar", keyboard_type=ft.KeyboardType.NUMBER, width=150, text_size=15, border_radius=14)
+        entrada_pagado = ft.TextField(label="Importe pagado", keyboard_type=ft.KeyboardType.NUMBER, width=150, text_size=15, border_radius=14)
         cambio_texto = ft.Text("0", size=20, weight=ft.FontWeight.BOLD, color=VERDE)
         error_cambio = ft.Text("", size=12, color=ROJO)
 
@@ -2862,8 +2965,8 @@ def main(page: ft.Page):
         # MARGEN
         contenido_margen = None
         if es_propietario():
-            entrada_costo = ft.TextField(label="Costo del producto", keyboard_type=ft.KeyboardType.NUMBER, width=150, text_size=15)
-            entrada_margen = ft.TextField(label="Margen deseado (%)", keyboard_type=ft.KeyboardType.NUMBER, width=150, text_size=15)
+            entrada_costo = ft.TextField(label="Costo del producto", keyboard_type=ft.KeyboardType.NUMBER, width=150, text_size=15, border_radius=14)
+            entrada_margen = ft.TextField(label="Margen deseado (%)", keyboard_type=ft.KeyboardType.NUMBER, width=150, text_size=15, border_radius=14)
             precio_sugerido = ft.Text("0", size=20, weight=ft.FontWeight.BOLD, color=AZUL)
             ganancia_sugerida = ft.Text("0", size=14, color=VERDE)
             error_margen = ft.Text("", size=12, color=ROJO)
@@ -2902,12 +3005,12 @@ def main(page: ft.Page):
         # GASTOS
         contenido_gastos = None
         if es_propietario():
-            gasto_concepto = ft.TextField(label="Concepto", width=260, text_size=15)
-            gasto_importe = ft.TextField(label="Importe", keyboard_type=ft.KeyboardType.NUMBER, width=140, text_size=15)
+            gasto_concepto = ft.TextField(label="Concepto", width=260, text_size=15, border_radius=14)
+            gasto_importe = ft.TextField(label="Importe", keyboard_type=ft.KeyboardType.NUMBER, width=140, text_size=15, border_radius=14)
             gasto_moneda = ft.Dropdown(label="Moneda", value="CUP", width=110, options=[ft.dropdown.Option(key=m, text=m) for m in ("CUP", "USD", "EUR")])
-            gasto_fecha = ft.TextField(label="Fecha (AAAA-MM-DD)", value=date.today().isoformat(), width=160, text_size=15)
+            gasto_fecha = ft.TextField(label="Fecha (AAAA-MM-DD)", value=date.today().isoformat(), width=160, text_size=15, border_radius=14)
             gasto_categoria = ft.Dropdown(label="Categoría", value="Otros", width=170, options=[ft.dropdown.Option(key=c, text=c) for c in CATEGORIAS_GASTO])
-            gasto_observaciones = ft.TextField(label="Observaciones (opcional)", width=260, text_size=15)
+            gasto_observaciones = ft.TextField(label="Observaciones (opcional)", width=260, text_size=15, border_radius=14)
             gasto_error = ft.Text("", size=12, color=ROJO)
             lista_gastos = ft.Column(spacing=8)
             filtro_periodo = ft.Dropdown(
@@ -2919,8 +3022,8 @@ def main(page: ft.Page):
                     ft.dropdown.Option(key="personalizado", text="Personalizado"),
                 ],
             )
-            filtro_desde = ft.TextField(label="Desde (AAAA-MM-DD)", width=150, visible=False, text_size=15)
-            filtro_hasta = ft.TextField(label="Hasta (AAAA-MM-DD)", width=150, visible=False, text_size=15)
+            filtro_desde = ft.TextField(label="Desde (AAAA-MM-DD)", width=150, visible=False, text_size=15, border_radius=14)
+            filtro_hasta = ft.TextField(label="Hasta (AAAA-MM-DD)", width=150, visible=False, text_size=15, border_radius=14)
             total_gastos_texto = ft.Text("", size=14, color=AZUL)
 
             def rango_fechas():
@@ -2993,8 +3096,8 @@ def main(page: ft.Page):
                                     ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_color=ROJO, tooltip="Eliminar gasto", on_click=eliminar_gasto),
                                 ],
                             ),
-                            bgcolor=FONDO_TARJETA, padding=10, border_radius=10,
-                            border=ft.Border.all(1, "#D8DEE6"),
+                            bgcolor=FONDO_TARJETA, padding=10, border_radius=14,
+                            border=ft.Border.all(1, BORDE),
                         )
                     )
                 totales_texto = "Totales: " + "  ·  ".join(f"{formato_numero(v)} {m}" for m, v in totales.items() if v > 0)
@@ -3061,7 +3164,7 @@ def main(page: ft.Page):
                     ft.Row(controls=[gasto_fecha, gasto_categoria, boton_guardar_gasto], spacing=8, wrap=True),
                     gasto_observaciones,
                     gasto_error,
-                    ft.Divider(height=1, color="#D8DEE6"),
+                    ft.Divider(height=1, color=BORDE),
                     ft.Row(controls=[filtro_periodo, filtro_desde, filtro_hasta], spacing=8, wrap=True),
                     total_gastos_texto,
                     lista_gastos,
@@ -3081,8 +3184,8 @@ def main(page: ft.Page):
                     ft.dropdown.Option(key="personalizado", text="Personalizado"),
                 ],
             )
-            informe_desde = ft.TextField(label="Desde (AAAA-MM-DD)", width=150, visible=False, text_size=15)
-            informe_hasta = ft.TextField(label="Hasta (AAAA-MM-DD)", width=150, visible=False, text_size=15)
+            informe_desde = ft.TextField(label="Desde (AAAA-MM-DD)", width=150, visible=False, text_size=15, border_radius=14)
+            informe_hasta = ft.TextField(label="Hasta (AAAA-MM-DD)", width=150, visible=False, text_size=15, border_radius=14)
             resultado_informe = ft.Column(spacing=8)
 
             def rango_informe():
@@ -3143,7 +3246,7 @@ def main(page: ft.Page):
                             ],
                             spacing=3,
                         ),
-                        bgcolor="#E5E9EF", padding=12, border_radius=10,
+                        bgcolor="#E8ECF1", padding=12, border_radius=14,
                     ),
                     ft.Container(
                         content=ft.Column(
@@ -3153,7 +3256,7 @@ def main(page: ft.Page):
                             ],
                             spacing=3,
                         ),
-                        bgcolor="#E5E9EF", padding=12, border_radius=10,
+                        bgcolor="#E8ECF1", padding=12, border_radius=14,
                     ),
                     ft.Container(
                         content=ft.Column(
@@ -3164,7 +3267,7 @@ def main(page: ft.Page):
                             ],
                             spacing=3,
                         ),
-                        bgcolor="#E5E9EF", padding=12, border_radius=10,
+                        bgcolor="#E8ECF1", padding=12, border_radius=14,
                     ),
                     ft.Container(
                         content=ft.Column(
@@ -3174,7 +3277,7 @@ def main(page: ft.Page):
                             ],
                             spacing=3,
                         ),
-                        bgcolor="#E5E9EF", padding=12, border_radius=10,
+                        bgcolor="#E8ECF1", padding=12, border_radius=14,
                     ),
                     ft.Text("Gastos generales por moneda", size=13, color=GRIS),
                     ft.Row(
@@ -3190,7 +3293,7 @@ def main(page: ft.Page):
                             ],
                             spacing=3,
                         ),
-                        bgcolor="#E5E9EF", padding=12, border_radius=10,
+                        bgcolor="#E8ECF1", padding=12, border_radius=14,
                     ),
                 ])
                 page.update()
@@ -3260,16 +3363,16 @@ def main(page: ft.Page):
             )
 
         secciones = [
-            ft.Container(content=contador_efectivo, bgcolor=FONDO_TARJETA, padding=20, border_radius=18, margin=ft.Margin(left=20, right=20, top=15, bottom=10)),
-            ft.Container(content=calculadora_cambio, bgcolor=FONDO_TARJETA, padding=20, border_radius=18, margin=ft.Margin(left=20, right=20, top=10, bottom=10)),
+            ft.Container(content=contador_efectivo, bgcolor=FONDO_TARJETA, padding=20, border_radius=22, margin=ft.Margin(left=20, right=20, top=15, bottom=10), border=ft.Border.all(1, BORDE)),
+            ft.Container(content=calculadora_cambio, bgcolor=FONDO_TARJETA, padding=20, border_radius=22, margin=ft.Margin(left=20, right=20, top=10, bottom=10), border=ft.Border.all(1, BORDE)),
         ]
         if contenido_margen is not None:
-            secciones.append(ft.Container(content=contenido_margen, bgcolor=FONDO_TARJETA, padding=20, border_radius=18, margin=ft.Margin(left=20, right=20, top=10, bottom=10)))
+            secciones.append(ft.Container(content=contenido_margen, bgcolor=FONDO_TARJETA, padding=20, border_radius=22, margin=ft.Margin(left=20, right=20, top=10, bottom=10), border=ft.Border.all(1, BORDE)))
         if contenido_gastos is not None:
-            secciones.append(ft.Container(content=contenido_gastos, bgcolor=FONDO_TARJETA, padding=20, border_radius=18, margin=ft.Margin(left=20, right=20, top=10, bottom=10)))
+            secciones.append(ft.Container(content=contenido_gastos, bgcolor=FONDO_TARJETA, padding=20, border_radius=22, margin=ft.Margin(left=20, right=20, top=10, bottom=10), border=ft.Border.all(1, BORDE)))
         if contenido_informes is not None:
-            secciones.append(ft.Container(content=contenido_informes, bgcolor=FONDO_TARJETA, padding=20, border_radius=18, margin=ft.Margin(left=20, right=20, top=10, bottom=10)))
-        secciones.append(ft.Container(content=contenido_seguridad, bgcolor=FONDO_TARJETA, padding=25, border_radius=18, margin=ft.Margin(left=20, right=20, top=10, bottom=20)))
+            secciones.append(ft.Container(content=contenido_informes, bgcolor=FONDO_TARJETA, padding=20, border_radius=22, margin=ft.Margin(left=20, right=20, top=10, bottom=10), border=ft.Border.all(1, BORDE)))
+        secciones.append(ft.Container(content=contenido_seguridad, bgcolor=FONDO_TARJETA, padding=25, border_radius=22, margin=ft.Margin(left=20, right=20, top=10, bottom=20), border=ft.Border.all(1, BORDE)))
 
         return ft.Column(
             controls=[
@@ -3341,8 +3444,8 @@ def main(page: ft.Page):
                         content=ft.Icon(icono, size=22, color=AZUL),
                         width=44,
                         height=44,
-                        bgcolor="#E5E9EF",
-                        border_radius=12,
+                        bgcolor="#E8ECF1",
+                        border_radius=14,
                         alignment=ft.Alignment.CENTER,
                     ),
                     ft.Column(
@@ -3359,8 +3462,9 @@ def main(page: ft.Page):
             ),
             bgcolor=FONDO_TARJETA,
             padding=16,
-            border_radius=15,
+            border_radius=18,
             margin=ft.Margin(left=20, right=20, top=5, bottom=5),
+            border=ft.Border.all(1, BORDE),
             on_click=on_click,
         )
 
@@ -3404,9 +3508,9 @@ def main(page: ft.Page):
     def pantalla_cambiar_pin():
         rol = rol_actual["valor"]
         titulo_rol = "Propietario" if rol == "propietario" else "Administrador"
-        pin_actual = ft.TextField(label="PIN actual", password=True, keyboard_type=ft.KeyboardType.NUMBER, max_length=6, text_size=15)
-        pin_nuevo = ft.TextField(label="PIN nuevo", password=True, keyboard_type=ft.KeyboardType.NUMBER, max_length=6, text_size=15)
-        pin_confirmar = ft.TextField(label="Confirmar PIN nuevo", password=True, keyboard_type=ft.KeyboardType.NUMBER, max_length=6, text_size=15)
+        pin_actual = ft.TextField(label="PIN actual", password=True, keyboard_type=ft.KeyboardType.NUMBER, max_length=6, text_size=15, border_radius=14)
+        pin_nuevo = ft.TextField(label="PIN nuevo", password=True, keyboard_type=ft.KeyboardType.NUMBER, max_length=6, text_size=15, border_radius=14)
+        pin_confirmar = ft.TextField(label="Confirmar PIN nuevo", password=True, keyboard_type=ft.KeyboardType.NUMBER, max_length=6, text_size=15, border_radius=14)
         error = ft.Text("", size=13, color=ROJO)
         exito = ft.Text("", size=13, color=VERDE)
 
@@ -3471,8 +3575,9 @@ def main(page: ft.Page):
                         ],
                         spacing=12,
                     ),
-                    bgcolor=FONDO_TARJETA, padding=20, border_radius=18,
+                    bgcolor=FONDO_TARJETA, padding=20, border_radius=22,
                     margin=ft.Margin(left=20, right=20, top=10, bottom=10),
+                    border=ft.Border.all(1, BORDE),
                 ),
             ],
             spacing=5,
@@ -3482,15 +3587,10 @@ def main(page: ft.Page):
 
     def pantalla_licencia():
         permitido, motivo, tipo, info = acceso_permitido()
-        if tipo == "licencia":
-            estado = f"Licencia activa. Quedan {info} día(s)."
-            color_estado = VERDE
-        elif tipo == "prueba":
-            estado = f"Período de prueba activo. Quedan {info:.1f} horas."
-            color_estado = DORADO
-        else:
-            estado = motivo
-            color_estado = ROJO
+        licencia_valida = tipo == "licencia"
+        expira = None
+        if licencia_valida:
+            _, _, _, expira = licencia_activa()
 
         aviso_copiado = ft.Text("", size=12, color=VERDE)
 
@@ -3514,6 +3614,7 @@ def main(page: ft.Page):
             multiline=False,
             text_size=15,
             bgcolor="#FFFFFF",
+            border_radius=14,
         )
         mensaje = ft.Text("", size=13, color=GRIS)
 
@@ -3524,10 +3625,131 @@ def main(page: ft.Page):
                 mensaje.color = ROJO
                 page.update()
                 return
-            ok, msg = activar_licencia(codigo)
+            ok, msg, expira_nueva = activar_licencia(codigo)
             mensaje.value = msg
             mensaje.color = VERDE if ok else ROJO
+            if ok:
+                mostrar_dialogo_activacion(expira_nueva)
             page.update()
+
+        if licencia_valida:
+            # Vista de licencia activa: sin campo de activación, con estado visible.
+            fecha_txt = expira.isoformat() if expira else ""
+            bloque_estado = ft.Container(
+                content=ft.Column(
+                    controls=[
+                        ft.Icon(ft.Icons.VERIFIED, size=48, color=VERDE),
+                        ft.Text("Licencia activa", size=22, weight=ft.FontWeight.BOLD, color=VERDE),
+                        ft.Text(
+                            f"Tu licencia está activa hasta el {fecha_txt}.",
+                            size=15, color=AZUL,
+                        ),
+                        ft.Text(
+                            "Ya puedes usar Gestiova sin restricciones.",
+                            size=13, color=GRIS,
+                        ),
+                    ],
+                    spacing=8,
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                bgcolor="#E7F0EA", padding=20, border_radius=18,
+                border=ft.Border.all(1, "#BFD8C8"),
+            )
+            cuerpo = ft.Column(
+                controls=[
+                    ft.Text(f"Estado: licencia activa. Quedan {info} día(s).", size=16, weight=ft.FontWeight.BOLD, color=VERDE),
+                    ft.Divider(),
+                    bloque_estado,
+                    ft.Text(
+                        f"Contacto: {CONTACTO_NOMBRE} · {CONTACTO_TELEFONO}",
+                        size=13, color=GRIS, text_align=ft.TextAlign.CENTER,
+                    ),
+                ],
+                spacing=12,
+            )
+        else:
+            if tipo == "prueba":
+                estado = f"Período de prueba activo. Quedan {info:.1f} horas."
+                color_estado = DORADO
+            else:
+                estado = motivo
+                color_estado = ROJO
+
+            cuerpo = ft.Column(
+                controls=[
+                    ft.Text(estado, size=16, weight=ft.FontWeight.BOLD, color=color_estado),
+                    ft.Divider(),
+                    ft.Text("Pasos para activar tu licencia", size=16, weight=ft.FontWeight.BOLD, color=AZUL),
+                    ft.Text(
+                        f"1. Transfiere {PRECIO_LICENCIA} a la tarjeta:\n"
+                        f"   {TARJETA_PAGO}\n"
+                        f"2. Haz una captura de la transferencia.\n"
+                        f"3. Pulsa «Solicitar Activación» y envía la captura por WhatsApp.\n"
+                        f"4. Cuando recibas el código de activación, pégalo abajo y pulsa «Activar licencia».",
+                        size=14, color=GRIS,
+                    ),
+                    ft.Row(
+                        controls=[
+                            ft.Text(f"Tarjeta: {TARJETA_PAGO}", size=15, color=AZUL, selectable=True),
+                            ft.IconButton(
+                                icon=ft.Icons.COPY,
+                                icon_size=20,
+                                tooltip="Copiar tarjeta",
+                                action=ft.CopyToClipboard(TARJETA_PAGO),
+                                on_click=copiar_tarjeta,
+                            ),
+                        ],
+                        spacing=6,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    ft.Row(
+                        controls=[
+                            ft.Text(f"Teléfono: {CONTACTO_TELEFONO}", size=15, color=AZUL, selectable=True),
+                            ft.IconButton(
+                                icon=ft.Icons.COPY,
+                                icon_size=20,
+                                tooltip="Copiar teléfono",
+                                action=ft.CopyToClipboard(CONTACTO_TELEFONO),
+                                on_click=copiar_telefono,
+                            ),
+                        ],
+                        spacing=6,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    ft.Divider(),
+                    ft.Text("Tu código de dispositivo:", size=14, color=GRIS),
+                    ft.Row(
+                        controls=[
+                            ft.Container(
+                                content=ft.Text(codigo_dispositivo, size=19, weight=ft.FontWeight.BOLD, color=DORADO),
+                                bgcolor="#FBF4E6", padding=12, border_radius=14,
+                                expand=True,
+                            ),
+                            ft.IconButton(
+                                icon=ft.Icons.COPY,
+                                icon_size=20,
+                                tooltip="Copiar código",
+                                action=ft.CopyToClipboard(codigo_dispositivo),
+                                on_click=copiar_codigo,
+                            ),
+                        ],
+                        spacing=6,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    aviso_copiado,
+                    ft.Button(
+                        content="Solicitar Activación",
+                        icon=ft.Icons.SEND,
+                        on_click=solicitar_activacion,
+                    ),
+                    ft.Divider(),
+                    ft.Text("Introduce el código recibido:", size=14, color=GRIS),
+                    campo_codigo,
+                    mensaje,
+                    ft.Button(content="Activar licencia", icon=ft.Icons.VERIFIED, on_click=activar),
+                ],
+                spacing=10,
+            )
 
         return ft.Column(
             controls=[
@@ -3542,83 +3764,10 @@ def main(page: ft.Page):
                     padding=ft.Padding(left=20, right=20, top=20, bottom=5),
                 ),
                 ft.Container(
-                    content=ft.Column(
-                        controls=[
-                            ft.Text(estado, size=16, weight=ft.FontWeight.BOLD, color=color_estado),
-                            ft.Divider(),
-                            ft.Text("Pasos para activar tu licencia", size=16, weight=ft.FontWeight.BOLD, color=AZUL),
-                            ft.Text(
-                                f"1. Transfiere {PRECIO_LICENCIA} a la tarjeta:\n"
-                                f"   {TARJETA_PAGO}\n"
-                                f"2. Haz una captura de la transferencia.\n"
-                                f"3. Pulsa «Solicitar Activación» y envía la captura por WhatsApp.\n"
-                                f"4. Cuando recibas el código de activación, pégalo abajo y pulsa «Activar licencia».",
-                                size=14, color=GRIS,
-                            ),
-                            ft.Row(
-                                controls=[
-                                    ft.Text(f"Tarjeta: {TARJETA_PAGO}", size=15, color=AZUL, selectable=True),
-                                    ft.IconButton(
-                                        icon=ft.Icons.COPY,
-                                        icon_size=20,
-                                        tooltip="Copiar tarjeta",
-                                        action=ft.CopyToClipboard(TARJETA_PAGO),
-                                        on_click=copiar_tarjeta,
-                                    ),
-                                ],
-                                spacing=6,
-                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                            ),
-                            ft.Row(
-                                controls=[
-                                    ft.Text(f"Teléfono: {CONTACTO_TELEFONO}", size=15, color=AZUL, selectable=True),
-                                    ft.IconButton(
-                                        icon=ft.Icons.COPY,
-                                        icon_size=20,
-                                        tooltip="Copiar teléfono",
-                                        action=ft.CopyToClipboard(CONTACTO_TELEFONO),
-                                        on_click=copiar_telefono,
-                                    ),
-                                ],
-                                spacing=6,
-                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                            ),
-                            ft.Divider(),
-                            ft.Text("Tu código de dispositivo:", size=14, color=GRIS),
-                            ft.Row(
-                                controls=[
-                                    ft.Container(
-                                        content=ft.Text(codigo_dispositivo, size=19, weight=ft.FontWeight.BOLD, color=DORADO),
-                                        bgcolor="#FFF8E7", padding=12, border_radius=10,
-                                        expand=True,
-                                    ),
-                                    ft.IconButton(
-                                        icon=ft.Icons.COPY,
-                                        icon_size=20,
-                                        tooltip="Copiar código",
-                                        action=ft.CopyToClipboard(codigo_dispositivo),
-                                        on_click=copiar_codigo,
-                                    ),
-                                ],
-                                spacing=6,
-                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                            ),
-                            aviso_copiado,
-                            ft.Button(
-                                content="Solicitar Activación",
-                                icon=ft.Icons.SEND,
-                                on_click=solicitar_activacion,
-                            ),
-                            ft.Divider(),
-                            ft.Text("Introduce el código recibido:", size=14, color=GRIS),
-                            campo_codigo,
-                            mensaje,
-                            ft.Button(content="Activar licencia", icon=ft.Icons.VERIFIED, on_click=activar),
-                        ],
-                        spacing=10,
-                    ),
-                    bgcolor=FONDO_TARJETA, padding=20, border_radius=18,
+                    content=cuerpo,
+                    bgcolor=FONDO_TARJETA, padding=20, border_radius=22,
                     margin=ft.Margin(left=20, right=20, top=10, bottom=10),
+                    border=ft.Border.all(1, BORDE),
                 ),
             ],
             spacing=5,
@@ -3658,8 +3807,9 @@ def main(page: ft.Page):
                         ],
                         spacing=10,
                     ),
-                    bgcolor=FONDO_TARJETA, padding=20, border_radius=18,
+                    bgcolor=FONDO_TARJETA, padding=20, border_radius=22,
                     margin=ft.Margin(left=20, right=20, top=10, bottom=10),
+                    border=ft.Border.all(1, BORDE),
                 ),
             ],
             spacing=5,
